@@ -1,0 +1,10 @@
+{
+  "name": "tiktok-quality-tool",
+  "version": "5.0.0",
+  "description": "TikTok Video Optimizer — client-side MP4 FastStart / bitrate optimizer",
+  "private": true,
+  "scripts": {
+    "check": "node --check app.js && node --check tiktok-bypass.js && node --check test/mp4.test.js",
+    "test": "node --test test/mp4.test.js"
+  }
+}

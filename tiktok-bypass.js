@@ -7,8 +7,11 @@
  * 2. LOẠI BỎ HOÀN TOÀN Track 3 dummy audio padding và fake duration (khắc phục triệt để lỗi tua/seeking).
  * 3. Đồng bộ thời lượng mvhd, tkhd, mdhd chuẩn xác 100% theo thời lượng thực tế của video.
  * 4. FastStart chuẩn quốc tế (đưa moov lên đầu tệp) giúp TikTok đọc video tức thì.
- * 5. Chuẩn hóa FourCC (hvc1 cho H.265, avc1 High Profile cho H.264) + btrt box tối ưu.
- * 6. Hỗ trợ xử lý trực tiếp File/Blob (Zero-copy Splicing) không lo tràn RAM trình duyệt.
+ * 5. Chuẩn hóa FourCC (hvc1 cho H.265, avc1 cho H.264, giữ nguyên profile/SPS gốc) + btrt box tối ưu.
+ * 6. File đầu ra được ghép bằng Blob slicing nên không tạo thêm một bản copy
+ *    đầy đủ trong RAM. GIỚI HẠN: file đầu vào vẫn được nạp toàn bộ vào RAM
+ *    qua arrayBuffer() (vì moov có thể nằm ở cuối file), tối đa 1.5 GB
+ *    (xem MAX_INPUT_BYTES). Không hỗ trợ fragmented MP4 (moof/mvex).
  */
 
 (function (root, factory) {
@@ -21,6 +24,12 @@
     }
 }(typeof self !== 'undefined' ? self : this, function () {
 
+    // Passthrough loads the whole input into RAM (see transformMp4).
+    const MAX_INPUT_BYTES = 1536 * 1024 * 1024; // 1.5 GiB — refused above this
+    const LARGE_INPUT_WARN_BYTES = 512 * 1024 * 1024; // warn above 512 MiB
+
+    // Metadata tag identifying this tool. Previously this faked the
+    // FFmpeg/Lavf encoder string ("Lavf61.7.100"); use our own tag instead.
     const UDTA_CLEAN = new Uint8Array([
         0, 0, 0, 71, 117, 100, 116, 97, // udta (size 71)
         0, 0, 0, 63, 109, 101, 116, 97, // meta
@@ -31,7 +40,7 @@
         0, 0, 0, 36, 169, 116, 111, 111,
         0, 0, 0, 28, 100, 97, 116, 97,
         0, 0, 0, 1, 0, 0, 0, 0,
-        76, 97, 118, 102, 54, 49, 46, 55, 46, 49, 48, 48 // Lavf61.7.100
+        84, 105, 107, 84, 111, 107, 79, 112, 116, 53, 46, 48 // TikTokOpt5.0
     ]);
 
     function readU16(bytes, offset) {
@@ -199,6 +208,47 @@
         return sizes;
     }
 
+    // Parse an mdhd box, handling both version 0 (32-bit duration) and
+    // version 1 (64-bit duration, common in iPhone/HEVC files).
+    // v0: version/flags(4) creation(4) modification(4) timescale(4) duration(4)
+    // v1: version/flags(4) creation(8) modification(8) timescale(4) duration(8)
+    // Offsets below are relative to the box start (8-byte box header).
+    function parseMdhd(data, mdhdBox) {
+        if (!mdhdBox) {
+            throw new Error('Không tìm thấy hộp mdhd trong track!');
+        }
+        const base = mdhdBox.offset;
+        const version = data[base + 8];
+        let timescale;
+        let duration;
+        if (version === 0) {
+            if (mdhdBox.size < 32) throw new Error('Hộp mdhd version 0 quá ngắn!');
+            timescale = readU32(data, base + 20);
+            duration = readU32(data, base + 24);
+        } else if (version === 1) {
+            if (mdhdBox.size < 40) throw new Error('Hộp mdhd version 1 quá ngắn!');
+            timescale = readU32(data, base + 28);
+            duration = readU64(data, base + 32);
+        } else {
+            throw new Error(`Phiên bản mdhd không hỗ trợ: ${version}`);
+        }
+        const durationSec = timescale > 0 ? duration / timescale : 0;
+        return { version, timescale, duration, durationSec, durationMs: Math.round(durationSec * 1000) };
+    }
+
+    // Count top-level boxes of a given type (used for fragmented-MP4 detection).
+    function countTopLevelBoxes(data, boxType) {
+        let count = 0;
+        let pos = 0;
+        while (pos < data.length) {
+            const b = parseBoxHeader(data, pos, data.length);
+            if (!b || b.size < 8 || pos + b.size > data.length) break;
+            if (b.type === boxType) count++;
+            pos += b.size;
+        }
+        return count;
+    }
+
     function buildBtrt(bufferSizeDB, maxBitrate, avgBitrate) {
         const payload = new Uint8Array(12);
         writeU32(payload, 0, bufferSizeDB);
@@ -219,10 +269,12 @@
         return buildBox('free', payload);
     }
 
+    // Keep the original avcC untouched: the SPS/PPS (including the profile
+    // byte) must stay consistent with the bitstream. Only the FourCC is
+    // normalised to avc1 by the caller. Previously this forced byte[1] to
+    // 0x64 (High Profile), which could disagree with the SPS.
     function buildAvcc(origAvccPayload) {
-        const out = new Uint8Array(origAvccPayload);
-        out[1] = 0x64; // High Profile 0x64
-        return buildBox('avcC', out);
+        return buildBox('avcC', new Uint8Array(origAvccPayload));
     }
 
     function buildStsdVideo(visualFixed78Bytes, codecBox, colrBox, paspBox, btrtBox, entryType = 'avc1') {
@@ -246,20 +298,62 @@
         return buildBox('stco', payload);
     }
 
+    function buildCo64(offsets) {
+        const count = offsets.length;
+        const payload = new Uint8Array(8 + count * 8);
+        writeU32(payload, 0, 0);
+        writeU32(payload, 4, count);
+        for (let i = 0; i < count; i++) {
+            writeU64(payload, 8 + i * 8, offsets[i]);
+        }
+        return buildBox('co64', payload);
+    }
+
+    // Build the chunk-offset box in the same flavour as the source file
+    // (stco or co64). Falls back to co64 when any offset exceeds 32 bits,
+    // so files larger than 4 GB keep valid offsets.
+    function buildChunkOffsetBox(offsets, use64) {
+        const needs64 = !!use64 || offsets.some((o) => o > 0xFFFFFFFF);
+        return needs64 ? buildCo64(offsets) : buildStco(offsets);
+    }
+
+    // Same-size placeholder used while estimating the final moov size.
+    // Must match buildChunkOffsetBox() byte-for-byte in size for the
+    // same chunk count, otherwise the moov size check below would fail.
+    function buildChunkOffsetPlaceholder(count, use64) {
+        const entrySize = use64 ? 8 : 4;
+        const size = 16 + count * entrySize;
+        const out = new Uint8Array(size);
+        writeU32(out, 0, size);
+        const type = use64 ? 'co64' : 'stco';
+        out[4] = type.charCodeAt(0);
+        out[5] = type.charCodeAt(1);
+        out[6] = type.charCodeAt(2);
+        out[7] = type.charCodeAt(3);
+        return out;
+    }
+
     /**
      * Build mvhd with REAL video duration (Không fake 0xFF để đảm bảo tính năng tua hoạt động 100%)
      */
+    // mvhd version 1 layout (payload 104 bytes):
+    // version/flags(4) creation(8) modification(8) timescale(4) duration(8)
+    // rate(4) volume(2) reserved(2) matrix(36) pre_defined(24) next_track_ID(4)
+    // Offsets: timescale 20, duration 24, rate 32, volume 36, matrix 40,
+    // next_track_ID 100.
     function buildMvhdClean(timescale = 1000, nextTrackId = 3, durationMs = 0) {
-        const payload = new Uint8Array(112);
+        const payload = new Uint8Array(104);
         payload[0] = 1; // Version 1 (64-bit)
         writeU32(payload, 20, timescale);
         writeU64(payload, 24, durationMs); // Thời lượng thực tế chính xác!
         writeU32(payload, 32, 0x00010000); // rate 1.0
         payload[36] = 0x01; payload[37] = 0x00; // volume 1.0
-        writeU32(payload, 48, 0x00010000); // matrix
-        writeU32(payload, 64, 0x00010000);
-        writeU32(payload, 80, 0x40000000);
-        writeU32(payload, 108, nextTrackId);
+        // Unity matrix: [0x00010000,0,0, 0,0x00010000,0, 0,0,0x40000000]
+        const matrix = [0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000];
+        for (let i = 0; i < 9; i++) {
+            writeU32(payload, 40 + i * 4, matrix[i]);
+        }
+        writeU32(payload, 100, nextTrackId);
         return buildBox('mvhd', payload);
     }
 
@@ -312,8 +406,17 @@
 
         if (isBlobInput) {
             log("Đang phân tích cấu trúc Atom MP4...", 10);
-            // Với file lớn, ta chỉ cần đọc phần đầu chứa moov/ftyp/mdat header
-            // Nhưng để tương thích chắc chắn với file moov ở cuối, ta nạp buffer
+            // LIMITATION: the whole file is loaded into RAM via arrayBuffer()
+            // because moov can sit at the end of the file. Files above
+            // MAX_INPUT_BYTES are refused; files above
+            // LARGE_INPUT_WARN_BYTES may be slow or fail on low-memory
+            // devices. Only the *output* uses zero-copy Blob slicing.
+            if (input.size > MAX_INPUT_BYTES) {
+                throw new Error(`File quá lớn (${(input.size / 1048576).toFixed(0)} MB). Giới hạn passthrough là 1.5 GB — hãy dùng chế độ 'Nén giảm dung lượng' hoặc chia nhỏ video.`);
+            }
+            if (input.size > LARGE_INPUT_WARN_BYTES) {
+                log('Cảnh báo: file lớn, quá trình xử lý nạp toàn bộ file vào RAM và có thể chậm hoặc lỗi trên thiết bị ít bộ nhớ.', 10);
+            }
             const buf = await input.arrayBuffer();
             data = new Uint8Array(buf);
         } else {
@@ -325,6 +428,16 @@
         const mdatBox = findBox(data, 'mdat');
         if (!moovBox || !mdatBox) {
             throw new Error("Không thể phân tích cấu trúc video (không tìm thấy moov/mdat). Bạn hãy chọn chế độ 'Nén giảm dung lượng' để chuẩn hóa video này.");
+        }
+
+        // Fragmented MP4 (moof/mvex, or more than one mdat) cannot be
+        // rebuilt by this container rewriter — refuse instead of silently
+        // producing a broken file.
+        const hasMoof = !!findBox(data, 'moof');
+        const hasMvex = !!findBox(data, 'mvex', moovBox.offset, moovBox.offset + moovBox.size);
+        const mdatCount = countTopLevelBoxes(data, 'mdat');
+        if (hasMoof || hasMvex || mdatCount > 1) {
+            throw new Error("File fragmented MP4 chưa được hỗ trợ, hãy dùng chế độ 'Nén giảm dung lượng' để chuẩn hóa video này.");
         }
 
         const origMdatDataStart = mdatBox.offset + (mdatBox.headerLen || 8);
@@ -361,10 +474,8 @@
         const origFrames = videoSizes.length;
 
         const vMdhd = findBoxPath(data, ['mdia', 'mdhd'], vtStart, vtEnd);
-        const vTimescale = readU32(data, vMdhd.offset + 20);
-        const vDuration = readU32(data, vMdhd.offset + 24);
-        const vDurationSec = vTimescale > 0 ? (vDuration / vTimescale) : 0;
-        const vDurationMs = Math.round(vDurationSec * 1000);
+        // Handles both mdhd v0 (32-bit duration) and v1 (64-bit duration).
+        const { durationSec: vDurationSec, durationMs: vDurationMs } = parseMdhd(data, vMdhd);
 
         // Detect Codec: H.264 (avcC) or H.265 (hvcC)
         const stsdContent = data.subarray(vStsd.offset + 8, vStsd.offset + vStsd.size);
@@ -450,12 +561,13 @@
         const videoMdhd = data.subarray(vMdhd.offset, vMdhd.offset + vMdhd.size);
 
         const vHdlr = findBoxPath(data, ['mdia', 'hdlr'], vtStart, vtEnd);
-        const videoHdlr = data.subarray(vHdlr.offset, vHdlr.offset + vHdlr.size);
-
         const vmhd = findBoxPath(data, ['mdia', 'minf', 'vmhd'], vtStart, vtEnd);
-        const videoVmhd = data.subarray(vmhd.offset, vmhd.offset + vmhd.size);
-
         const dinf = findBoxPath(data, ['mdia', 'minf', 'dinf'], vtStart, vtEnd);
+        if (!vHdlr || !vmhd || !dinf) {
+            throw new Error('Thiếu các hộp metadata video thiết yếu (hdlr/vmhd/dinf).');
+        }
+        const videoHdlr = data.subarray(vHdlr.offset, vHdlr.offset + vHdlr.size);
+        const videoVmhd = data.subarray(vmhd.offset, vmhd.offset + vmhd.size);
         const videoDinf = data.subarray(dinf.offset, dinf.offset + dinf.size);
 
         // Giữ nguyên 100% các bảng khung hình gốc
@@ -466,11 +578,9 @@
         const videoSdtpBox = vSdtp ? data.subarray(vSdtp.offset, vSdtp.offset + vSdtp.size) : new Uint8Array(0);
         const videoCttsBox = vCtts ? data.subarray(vCtts.offset, vCtts.offset + vCtts.size) : new Uint8Array(0);
 
-        // Video STCO placeholder
-        const vStcoPhSize = 16 + videoChunks.length * 4;
-        const vStcoPh = new Uint8Array(vStcoPhSize);
-        writeU32(vStcoPh, 0, vStcoPhSize);
-        vStcoPh[4] = 115; vStcoPh[5] = 116; vStcoPh[6] = 99; vStcoPh[7] = 111;
+        // Video chunk-offset placeholder (same flavour/size as the final box)
+        const vUseCo64 = vStco.type === 'co64';
+        const vStcoPh = buildChunkOffsetPlaceholder(videoChunks.length, vUseCo64);
 
         const vStblParts = [videoStsdNew, videoSttsBox];
         if (videoStssBox.length > 0) vStblParts.push(videoStssBox);
@@ -489,12 +599,14 @@
         let audioTrak = new Uint8Array(0);
         let audioChunks = [];
         let hasAudio = false;
+        let aUseCo64 = false; // set inside the audio-track block, read by the rebuild below
 
         if (at) {
             hasAudio = true;
             const atStart = at.offset + 8;
             const atEnd = at.offset + at.size;
             const aStbl = findBoxPath(data, ['mdia', 'minf', 'stbl'], atStart, atEnd);
+            if (!aStbl) throw new Error('Không tìm thấy bảng stbl trong luồng Audio!');
             const asbStart = aStbl.offset + 8;
             const asbEnd = aStbl.offset + aStbl.size;
 
@@ -505,13 +617,16 @@
             const aStsd = findBox(data, 'stsd', asbStart, asbEnd);
             const aSgpd = findBox(data, 'sgpd', asbStart, asbEnd);
             const aSbgp = findBox(data, 'sbgp', asbStart, asbEnd);
+            if (!aStco || !aStsz || !aStsc || !aStts || !aStsd) {
+                throw new Error('Thiếu các bảng metadata audio thiết yếu (stco/stsz/stsc/stts/stsd).');
+            }
 
             audioChunks = parseChunkOffsets(data, aStco);
 
             const aMdhd = findBoxPath(data, ['mdia', 'mdhd'], atStart, atEnd);
-            const aTimescale = readU32(data, aMdhd.offset + 20);
-            const aDuration = readU32(data, aMdhd.offset + 24);
-            const aDurationMs = aTimescale > 0 ? Math.round(aDuration * 1000 / aTimescale) : vDurationMs;
+            // Handles both mdhd v0 and v1, like the video track.
+            const { durationMs: aDurationMsParsed } = parseMdhd(data, aMdhd);
+            const aDurationMs = aDurationMsParsed || vDurationMs;
 
             const aTkhdOrig = data.subarray(atStart, atStart + readU32(data, atStart));
             const aTkhdNew = updateTkhd(aTkhdOrig, 2, aDurationMs, 1, 0x0100); // track_id = 2, alt_group = 1, volume 1.0
@@ -521,12 +636,13 @@
             const audioMdhd = data.subarray(aMdhd.offset, aMdhd.offset + aMdhd.size);
 
             const aHdlr = findBoxPath(data, ['mdia', 'hdlr'], atStart, atEnd);
-            const audioHdlr = data.subarray(aHdlr.offset, aHdlr.offset + aHdlr.size);
-
             const aSmhd = findBoxPath(data, ['mdia', 'minf', 'smhd'], atStart, atEnd);
-            const audioSmhd = data.subarray(aSmhd.offset, aSmhd.offset + aSmhd.size);
-
             const aDinf = findBoxPath(data, ['mdia', 'minf', 'dinf'], atStart, atEnd);
+            if (!aHdlr || !aSmhd || !aDinf) {
+                throw new Error('Thiếu các hộp metadata audio thiết yếu (hdlr/smhd/dinf).');
+            }
+            const audioHdlr = data.subarray(aHdlr.offset, aHdlr.offset + aHdlr.size);
+            const audioSmhd = data.subarray(aSmhd.offset, aSmhd.offset + aSmhd.size);
             const audioDinf = data.subarray(aDinf.offset, aDinf.offset + aDinf.size);
 
             const aStsdBox = data.subarray(aStsd.offset, aStsd.offset + aStsd.size);
@@ -536,10 +652,8 @@
             const aSgpdBox = aSgpd ? data.subarray(aSgpd.offset, aSgpd.offset + aSgpd.size) : new Uint8Array(0);
             const aSbgpBox = aSbgp ? data.subarray(aSbgp.offset, aSbgp.offset + aSbgp.size) : new Uint8Array(0);
 
-            const aStcoPhSize = 16 + audioChunks.length * 4;
-            const aStcoPh = new Uint8Array(aStcoPhSize);
-            writeU32(aStcoPh, 0, aStcoPhSize);
-            aStcoPh[4] = 115; aStcoPh[5] = 116; aStcoPh[6] = 99; aStcoPh[7] = 111;
+            aUseCo64 = aStco.type === 'co64';
+            const aStcoPh = buildChunkOffsetPlaceholder(audioChunks.length, aUseCo64);
 
             const aStblParts = [aStsdBox, aSttsBox, aStscBox, aStszBox, aStcoPh];
             if (aSgpdBox.length > 0) aStblParts.push(aSgpdBox);
@@ -568,9 +682,9 @@
         const newMdatHdrLen = is64Mdat ? 16 : 8;
         const newMdatDataStart = ftyp.length + moovSizeFinal + free.length + newMdatHdrLen;
 
-        // Video offsets mới
+        // Video offsets mới (giữ nguyên stco/co64 gốc, co64 nếu offset > 4 GB)
         const newVOffsets = videoChunks.map(off => newMdatDataStart + (off - origMdatDataStart));
-        const vStcoNew = buildStco(newVOffsets);
+        const vStcoNew = buildChunkOffsetBox(newVOffsets, vUseCo64);
 
         // Rebuild Video Track
         vStblParts[vStblParts.length - 1] = vStcoNew;
@@ -582,7 +696,7 @@
         // Audio offsets mới nếu có
         if (hasAudio) {
             const newAOffsets = audioChunks.map(off => newMdatDataStart + (off - origMdatDataStart));
-            const aStcoNew = buildStco(newAOffsets);
+            const aStcoNew = buildChunkOffsetBox(newAOffsets, aUseCo64);
 
             const aStblPartsNew = [
                 findBox(audioTrak, 'stsd') ? audioTrak.subarray(findBox(audioTrak, 'stsd').offset, findBox(audioTrak, 'stsd').offset + findBox(audioTrak, 'stsd').size) : new Uint8Array(0)
@@ -696,7 +810,49 @@
         }
     }
 
+    // Heuristic codec probe using only head/tail slices (no full load).
+    // Returns { isH265: true | false | null, found: 'hvcC' | 'avcC' | null }.
+    // null means the moov was not inside the probed slices (inconclusive).
+    // Note: this is a byte-pattern heuristic — a coincidental match inside
+    // mdat payload is possible, so treat it as a hint, not proof.
+    async function probeMp4(input) {
+        const blob = (typeof Blob !== 'undefined' && input instanceof Blob)
+            ? input
+            : new Blob([input]);
+        const PROBE_BYTES = 4 * 1024 * 1024;
+        const head = new Uint8Array(await blob.slice(0, PROBE_BYTES).arrayBuffer());
+        const tailStart = Math.max(0, blob.size - PROBE_BYTES);
+        const tail = tailStart > 0
+            ? new Uint8Array(await blob.slice(tailStart).arrayBuffer())
+            : new Uint8Array(0);
+        let foundHvcC = false;
+        let foundAvcC = false;
+        for (const buf of [head, tail]) {
+            for (let i = 0; i + 4 <= buf.length; i++) {
+                if (buf[i] === 104 && buf[i + 1] === 118 && buf[i + 2] === 99 && buf[i + 3] === 67) foundHvcC = true;
+                if (buf[i] === 97 && buf[i + 1] === 118 && buf[i + 2] === 99 && buf[i + 3] === 67) foundAvcC = true;
+            }
+        }
+        if (foundHvcC) return { isH265: true, found: 'hvcC' };
+        if (foundAvcC) return { isH265: false, found: 'avcC' };
+        return { isH265: null, found: null };
+    }
+
     return {
-        transformMp4
+        transformMp4,
+        probeMp4,
+        // Exposed for unit tests (test/mp4.test.js); not part of the UI API.
+        _internals: {
+            parseMdhd,
+            buildMvhdClean,
+            buildStco,
+            buildCo64,
+            buildChunkOffsetBox,
+            buildAvcc,
+            parseBoxHeader,
+            findBox,
+            countTopLevelBoxes,
+            MAX_INPUT_BYTES,
+        },
     };
 }));

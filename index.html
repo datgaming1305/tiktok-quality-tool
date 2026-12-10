@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Tối Ưu Video TikTok</title>
-  <link rel="stylesheet" href="style.css?v=2.9">
+  <link rel="stylesheet" href="style.css?v=5.0">
 </head>
 <body>
 
@@ -244,10 +244,10 @@
     </section>
   </div>
 
-  <!-- Scripts (Vendor FFmpeg local for same-origin Web Worker support) -->
-  <script src="vendor/util.js?v=4.7"></script>
-  <script src="vendor/ffmpeg.js?v=4.7"></script>
-  <script src="tiktok-bypass.js?v=4.7"></script>
-  <script src="app.js?v=4.7"></script>
+  <!-- Scripts: vendor wrappers are local; the FFmpeg core itself is tried from vendor/ first, then the unpkg CDN (see loadFfmpegCore in app.js). Video data never leaves the browser. -->
+  <script src="vendor/util.js?v=5.0"></script>
+  <script src="vendor/ffmpeg.js?v=5.0"></script>
+  <script src="tiktok-bypass.js?v=5.0"></script>
+  <script src="app.js?v=5.0"></script>
 </body>
 </html>
